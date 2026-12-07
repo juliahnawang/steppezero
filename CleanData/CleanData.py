@@ -10,6 +10,7 @@ from urllib.parse import urlencode
 from urllib.request import urlopen
 
 WORKBOOK_ID = "1uxHzdkGqnOcCx97q8r-d02dafD_lkRDajSzejNCcrIw"
+# Read the same input tabs as ImportData.py, using the editable workbook copy.
 INPUT_TABS = (
     "key_assumptions_data",
     "electricity_data_test",
@@ -39,23 +40,25 @@ def clean_expressions(rows, scenario=SCENARIO):
     if missing:
         raise ValueError(f"Missing expression columns: {', '.join(sorted(missing))}")
 
-    ready = []
+    # Only rows marked Ready are candidates for writing to LEAP.
+    ready_rows = []
     destinations = set()
-    for number, row in enumerate(rows, start=2):
+    # The header is row 1, so data starts at spreadsheet row 2.
+    for row_number, row in enumerate(rows, start=2):
         fields = {column: (row[column] or "").strip() for column in columns}
         if fields["Status"].casefold() != "ready":
             continue
         if not all(fields.values()):
-            raise ValueError(f"Row {number}: fill every required column on a Ready row.")
+            raise ValueError(f"Row {row_number}: fill every required column on a Ready row.")
         if fields["Scenario"].casefold() != scenario.casefold():
             continue
         target = (fields["Branch"], fields["Variable"])
         key = tuple(value.casefold() for value in target)
         if key in destinations:
-            raise ValueError(f"Row {number}: duplicate destination {target}.")
+            raise ValueError(f"Row {row_number}: duplicate destination {target}.")
         destinations.add(key)
-        ready.append(fields)
-    return ready
+        ready_rows.append(fields)
+    return ready_rows
 
 
 def unit_key(unit):
@@ -76,6 +79,7 @@ def unit_key(unit):
 
 
 def destination(branch, variable):
+    # Match ImportData.py: Key Assumption values go into Activity Level.
     branch = branch.casefold().strip("\\")
     for prefix in ("key assumption\\", "key assumptions\\", "key\\"):
         if branch.startswith(prefix):
@@ -90,21 +94,23 @@ def audit_inputs(tables, expressions, scenario=SCENARIO):
     values = defaultdict(dict)
     required = {"Branch", "Variable", "Scenario", "Units", "Year", "Value", "Data status"}
 
+    # Check each tab before comparing records across tabs.
     for tab, rows in tables.items():
         if not rows or not required.issubset(rows[0]):
             missing = required - rows[0].keys() if rows else required
             issues.append(f"{tab}: missing columns or input rows ({', '.join(sorted(missing))}).")
             continue
 
-        for number, raw in enumerate(rows, start=2):
-            row = {column: (raw.get(column) or "").strip() for column in required}
+        for row_number, source_row in enumerate(rows, start=2):
+            row = {column: (source_row.get(column) or "").strip() for column in required}
             if not any(row.values()):
                 continue
+            # Skip rows marked as references or excluded from the import.
             if row["Data status"].casefold() == "not a leap input" or row["Variable"].casefold() == "reference":
                 continue
             if row["Scenario"] and row["Scenario"].casefold() != scenario.casefold():
                 continue
-            location = f"{tab} row {number}"
+            location = f"{tab} row {row_number}"
             missing = [name for name in ("Branch", "Variable", "Scenario", "Value") if not row[name]]
             if missing:
                 issues.append(f"{location}: missing {', '.join(missing)}.")
@@ -118,6 +124,7 @@ def audit_inputs(tables, expressions, scenario=SCENARIO):
                 issues.append(f"{location}: year {year!r} should be a four-digit year.")
                 year = None
 
+            # Check number formatting before removing commas or a percent sign.
             value = row["Value"]
             number_text = value.removesuffix("%").strip()
             if "," in number_text and not re.fullmatch(
@@ -141,16 +148,19 @@ def audit_inputs(tables, expressions, scenario=SCENARIO):
             if year:
                 values[target, year, unit].setdefault(numeric, location)
 
+    # Compare units only when records feed the same LEAP input.
     for target, found in units.items():
         if len(found) > 1:
             details = ", ".join(f"{unit or '(blank)'} at {location}" for unit, location in found.items())
             issues.append(f"{target[0]}: {target[1]} has inconsistent input units ({details}).")
 
+    # Flag different values reported for the same input, year and unit.
     for (target, year, _unit), found in values.items():
         if len(found) > 1:
             locations = ", ".join(found.values())
             issues.append(f"{target[0]}: {target[1]} has competing {year} values ({locations}).")
 
+    # Check whether source units match the units expected by Ready expressions.
     for row in expressions:
         target = destination(row["Branch"], row["Variable"])
         expected = unit_key(row["Units"])
